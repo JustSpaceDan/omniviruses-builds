@@ -36,6 +36,7 @@ jobs:
       revision: ${{ steps.release.outputs.revision }}
       tag: ${{ steps.release.outputs.tag }}
       matrix: ${{ steps.release.outputs.matrix }}
+      needs_build: ${{ steps.release.outputs.needs_build }}
     steps:
       - id: release
         env:
@@ -68,12 +69,13 @@ jobs:
                     ('android','ubuntu-24.04','android-arm64',['PCKClient-android-arm64-debug.apk','game-android-arm64.pck']),
                     ('apple','macos-15','ios-arm64 macos-universal',['PCKClient-ios-arm64-unsigned.ipa','PCKClient-macos-universal.zip','game-ios-arm64.pck','game-macos-universal.pck'])]
           matrix = {'include':[{'group':g,'runner':r,'targets':t} for g,r,t,assets in groups if not set(assets).issubset(names)]}
-          if not matrix['include']: raise SystemExit('Draft clients already complete; publish must be resumed explicitly')
-          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('matrix='+json.dumps(matrix,separators=(',',':'))+'\n')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              f.write('matrix='+json.dumps(matrix,separators=(',',':'))+'\n')
+              f.write('needs_build='+str(bool(matrix['include'])).lower()+'\n')
           PY
   clients:
     needs: prepare
-    if: inputs.rollback_from == ''
+    if: inputs.rollback_from == '' && needs.prepare.outputs.needs_build == 'true'
     environment: updater-trusted
     permissions:
       contents: write
@@ -116,7 +118,9 @@ jobs:
           python updater/tools/ci_release.py build --godot "$GODOT_BIN" --group "$GROUP" --tag "$TAG" --revision "$REVISION" --game-version "$VERSION"
   linux_arm64:
     needs: [prepare, clients]
-    if: inputs.rollback_from == ''
+    if: always() && needs.prepare.result == 'success' && inputs.rollback_from == '' && (needs.clients.result == 'success' || (needs.clients.result == 'skipped' && needs.prepare.outputs.needs_build == 'false'))
+    permissions:
+      contents: write # GitHub draft releases require push access even for downloads.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -138,7 +142,7 @@ jobs:
           ! grep -E 'SCRIPT ERROR|ERROR:' runtime.log
   publish:
     needs: [prepare, clients, linux_arm64]
-    if: always() && needs.prepare.result == 'success' && ((needs.clients.result == 'success' && needs.linux_arm64.result == 'success') || (needs.clients.result == 'skipped' && inputs.rollback_from != ''))
+    if: always() && needs.prepare.result == 'success' && ((needs.linux_arm64.result == 'success' && (needs.clients.result == 'success' || (needs.clients.result == 'skipped' && needs.prepare.outputs.needs_build == 'false'))) || (needs.clients.result == 'skipped' && inputs.rollback_from != ''))
     environment: updater-trusted
     permissions:
       contents: write
