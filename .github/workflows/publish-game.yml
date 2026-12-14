@@ -114,9 +114,31 @@ jobs:
           VERSION: ${{ inputs.game_version }}
         run: |
           python updater/tools/ci_release.py build --godot "$GODOT_BIN" --group "$GROUP" --tag "$TAG" --revision "$REVISION" --game-version "$VERSION"
-  publish:
+  linux_arm64:
     needs: [prepare, clients]
-    if: always() && needs.prepare.result == 'success' && (needs.clients.result == 'success' || (needs.clients.result == 'skipped' && inputs.rollback_from != ''))
+    if: inputs.rollback_from == ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Run the distributed client on native ARM64 Linux
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          mkdir -p "$RUNNER_TEMP/arm-client"
+          cd "$RUNNER_TEMP/arm-client"
+          gh release download "$TAG" --repo JustSpaceDan/omniviruses-builds --pattern PCKClient-linux-arm64.tar.gz
+          tar -xzf PCKClient-linux-arm64.tar.gz
+          file Omniviruses.arm64
+          timeout 60 ./Omniviruses.arm64 --headless --max-fps 60 -- --updater-no-network --updater-smoke 2>&1 | tee runtime.log
+          grep -q UPDATER_GAME_READY runtime.log
+          grep -q UPDATER_PRESENTATION_READY runtime.log
+          ! grep -E 'SCRIPT ERROR|ERROR:' runtime.log
+  publish:
+    needs: [prepare, clients, linux_arm64]
+    if: always() && needs.prepare.result == 'success' && ((needs.clients.result == 'success' && needs.linux_arm64.result == 'success') || (needs.clients.result == 'skipped' && inputs.rollback_from != ''))
     environment: updater-trusted
     permissions:
       contents: write
