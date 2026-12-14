@@ -1,0 +1,144 @@
+name: Build and publish Omniviruses clients
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Private main commit (main or full SHA)'
+        default: main
+        required: true
+      game_version:
+        description: 'Game content version'
+        default: '0.2.0'
+        required: true
+      channel:
+        type: choice
+        options: [dev, stable]
+        default: dev
+        required: true
+      rollback_from:
+        description: 'Optional previous game-r... release; republish its signed packs with a new revision'
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: omniviruses-publication
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      revision: ${{ steps.release.outputs.revision }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ inputs.game_version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9A-Za-z.+_-]+$ ]]
+          revision=$(date +%s%3N)
+          tag="game-r$revision"
+          gh release create "$tag" --repo "$REPOSITORY" --draft --title "Omniviruses $VERSION ($revision)" --notes "Exported clients and signed PCK packages. Physical device validation pending."
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  clients:
+    needs: prepare
+    if: inputs.rollback_from == ''
+    environment: updater-trusted
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: windows
+            runner: windows-2022
+            targets: windows-x86_64
+          - group: linux
+            runner: ubuntu-24.04
+            targets: linux-x86_64 linux-arm64
+          - group: android
+            runner: ubuntu-24.04
+            targets: android-arm64
+          - group: apple
+            runner: macos-15
+            targets: ios-arm64 macos-universal
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: JustSpaceDan/omniviruses
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.UPDATER_SOURCE_KEY }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require trusted main history
+        shell: bash
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Isolate CI editor settings
+        shell: bash
+        run: echo "XDG_CONFIG_HOME=$RUNNER_TEMP/godot-config" >> "$GITHUB_ENV"
+      - name: Install verified Godot templates
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          set -euo pipefail
+          godot=$(python updater/tools/setup_godot.py --targets $TARGETS | tail -n 1)
+          echo "GODOT_BIN=$godot" >> "$GITHUB_ENV"
+      - name: Build exported clients and platform packs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GROUP: ${{ matrix.group }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+          VERSION: ${{ inputs.game_version }}
+        run: |
+          python updater/tools/ci_release.py build --godot "$GODOT_BIN" --group "$GROUP" --tag "$TAG" --revision "$REVISION" --game-version "$VERSION"
+  publish:
+    needs: [prepare, clients]
+    if: always() && needs.prepare.result == 'success' && (needs.clients.result == 'success' || (needs.clients.result == 'skipped' && inputs.rollback_from != ''))
+    environment: updater-trusted
+    permissions:
+      contents: write
+      pages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: JustSpaceDan/omniviruses
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.UPDATER_SOURCE_KEY }}
+          persist-credentials: false
+          fetch-depth: 0
+      - run: git merge-base --is-ancestor HEAD origin/main
+      - name: Install signature-verification engine
+        run: |
+          set -euo pipefail
+          godot=$(python updater/tools/setup_godot.py --targets linux-x86_64 | tail -n 1)
+          echo "GODOT_BIN=$godot" >> "$GITHUB_ENV"
+      - name: Sign and publish verified HTTPS assets
+        env:
+          UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+          VERSION: ${{ inputs.game_version }}
+          CHANNEL: ${{ inputs.channel }}
+          ROLLBACK_FROM: ${{ inputs.rollback_from }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/updater-signing.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$UPDATER_SIGNING_KEY" | tr -d '\r' > "$key"
+          unset UPDATER_SIGNING_KEY
+          python updater/tools/ci_release.py publish --godot "$GODOT_BIN" --key "$key" --tag "$TAG" --revision "$REVISION" --channel "$CHANNEL" --game-version "$VERSION" --rollback-from "$ROLLBACK_FROM"
