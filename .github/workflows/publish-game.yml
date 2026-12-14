@@ -18,6 +18,9 @@ on:
       rollback_from:
         description: 'Optional previous game-r... release; republish its signed packs with a new revision'
         default: ''
+      resume_tag:
+        description: 'Optional unfinished draft game-r...; rebuild only missing client groups'
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -32,20 +35,42 @@ jobs:
     outputs:
       revision: ${{ steps.release.outputs.revision }}
       tag: ${{ steps.release.outputs.tag }}
+      matrix: ${{ steps.release.outputs.matrix }}
     steps:
       - id: release
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           VERSION: ${{ inputs.game_version }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9A-Za-z.+_-]+$ ]]
-          revision=$(date +%s%3N)
-          tag="game-r$revision"
-          gh release create "$tag" --repo "$REPOSITORY" --draft --title "Omniviruses $VERSION ($revision)" --notes "Exported clients and signed PCK packages. Physical device validation pending."
+          if [[ -n "$RESUME_TAG" ]]; then
+            [[ "$RESUME_TAG" =~ ^game-r[0-9]+$ ]]
+            tag="$RESUME_TAG"
+            revision="${tag#game-r}"
+            test "$(gh release view "$tag" --repo "$REPOSITORY" --json isDraft --jq .isDraft)" = true
+          else
+            revision=$(date +%s%3N)
+            tag="game-r$revision"
+            gh release create "$tag" --repo "$REPOSITORY" --draft --title "Omniviruses $VERSION ($revision)" --notes "Exported clients and signed PCK packages. Physical device validation pending."
+          fi
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          export TAG="$tag"
+          python - <<'PY'
+          import json, os, subprocess
+          metadata = json.loads(subprocess.check_output(['gh','release','view',os.environ['TAG'],'--repo',os.environ['REPOSITORY'],'--json','assets'], text=True))
+          names = {a['name'] for a in metadata['assets']}
+          groups = [('windows','windows-2022','windows-x86_64',['PCKClient-windows-x86_64.zip','game-windows-x86_64.pck']),
+                    ('linux','ubuntu-24.04','linux-x86_64 linux-arm64',['PCKClient-linux-x86_64.tar.gz','PCKClient-linux-arm64.tar.gz','game-linux-x86_64.pck','game-linux-arm64.pck']),
+                    ('android','ubuntu-24.04','android-arm64',['PCKClient-android-arm64-debug.apk','game-android-arm64.pck']),
+                    ('apple','macos-15','ios-arm64 macos-universal',['PCKClient-ios-arm64-unsigned.ipa','PCKClient-macos-universal.zip','game-ios-arm64.pck','game-macos-universal.pck'])]
+          matrix = {'include':[{'group':g,'runner':r,'targets':t} for g,r,t,assets in groups if not set(assets).issubset(names)]}
+          if not matrix['include']: raise SystemExit('Draft clients already complete; publish must be resumed explicitly')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('matrix='+json.dumps(matrix,separators=(',',':'))+'\n')
+          PY
   clients:
     needs: prepare
     if: inputs.rollback_from == ''
@@ -54,20 +79,7 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - group: windows
-            runner: windows-2022
-            targets: windows-x86_64
-          - group: linux
-            runner: ubuntu-24.04
-            targets: linux-x86_64 linux-arm64
-          - group: android
-            runner: ubuntu-24.04
-            targets: android-arm64
-          - group: apple
-            runner: macos-15
-            targets: ios-arm64 macos-universal
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
     steps:
